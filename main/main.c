@@ -9,6 +9,7 @@ static atomic_uint blocked_queries, http_checks, nintendo_queries;
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_wifi.h"
+#include "esp_wifi_ap_get_sta_list.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_log.h"
@@ -163,8 +164,8 @@ static esp_err_t api_status(httpd_req_t *r) {
     wifi_sta_list_t list={0};
     if(esp_wifi_ap_get_sta_list(&list)!=ESP_OK)
         return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"client list unavailable");
-    esp_netif_sta_list_t ips={0};
-    esp_netif_get_sta_list(&list,&ips);
+    wifi_sta_mac_ip_list_t ips={0};
+    if (esp_wifi_ap_get_sta_list_with_ip(&list,&ips)!=ESP_OK) ips.num=0;
     char out[2048];
     int p=snprintf(out,sizeof(out),"{\"nintendo\":%lu,\"blocked\":%lu,\"checks\":%lu,\"uptime\":%llu,\"heap\":%lu,\"clients\":[",
         (unsigned long)atomic_load(&nintendo_queries),(unsigned long)atomic_load(&blocked_queries),(unsigned long)atomic_load(&http_checks),
