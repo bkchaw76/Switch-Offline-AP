@@ -1,1 +1,23 @@
-
+name: Build ESP32 firmware
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and merge
+        shell: bash
+        run: |
+          . /opt/esp/idf/export.sh
+          idf.py set-target esp32
+          idf.py build
+          mkdir -p output
+          esptool.py --chip esp32 merge_bin -o output/firmware.bin --flash_mode dio --flash_size 4MB 0x1000 build/bootloader/bootloader.bin 0x8000 build/partition_table/partition-table.bin 0x10000 build/switch_offline_ap.bin
+          cp Flash.ps1 output/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Switch-Offline-AP-ESP32
+          path: output/
