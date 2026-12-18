@@ -3,6 +3,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <ctype.h>
+#include <stdatomic.h>
+#include "esp_timer.h"
+static atomic_uint blocked_queries, http_checks;
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_wifi.h"
@@ -92,22 +95,34 @@ static void dns_task(void *arg) {
             memcpy(b+q,rdata,answer_size); q+=answer_size;
             p=q; b[7]=1;
         }
+        if (!probe) atomic_fetch_add(&blocked_queries,1);
         sendto(s,b,p,0,(struct sockaddr *)&peer,len);
     }
 }
+static const char dashboard[] = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta charset=\"utf-8\"><title>Switch Offline</title><style> *{box-sizing:border-box}body{background:#101318;color:#e5e7eb;font:15px system-ui,sans-serif;margin:0}main{max-width:640px;margin:auto;padding:20px}h1{font-size:25px;margin:0}h2{font-size:16px;margin:24px 0 12px}small{color:#a4adba}section,.tile{background:#191e26;border:1px solid #29313d;border-radius:14px;padding:16px;margin:12px 0}.green{color:#4ade80}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.grid.two{grid-template-columns:repeat(2,1fr)}.tile{margin:0;padding:12px}.value{font-size:22px;font-weight:700;display:block}.device{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 0;border-bottom:1px solid #29313d}.device:last-child{border:0}.device small{display:block;overflow-wrap:anywhere}.right{text-align:right;white-space:nowrap}.bar{display:inline-block;width:4px;margin-left:3px;border-radius:2px;background:#4ade80}.dim{background:#394353}.line{display:flex;justify-content:space-between;padding:7px 0}footer{text-align:center;margin:22px 0;color:#a4adba;font-size:12px}</style></head><body><main><h1>Switch Offline</h1><small>ESP32 Access Point · v1.2</small><section><strong class=\"green\">Offline protection</strong><p>No upstream Wi-Fi or NAT configured</p><small>Local gateway · 192.168.4.1</small></section><div class=\"grid\"><div class=\"tile\"><span class=\"value\" id=\"count\">—</span><small>Clients</small></div><div class=\"tile\"><span class=\"value\">2.4 GHz</span><small>Wi-Fi band</small></div><div class=\"tile\"><span class=\"value\">6</span><small>Channel</small></div></div><h2>Connected devices</h2><section id=\"devices\">Loading…</section><h2>DNS activity</h2><div class=\"grid two\"><div class=\"tile\"><span class=\"value\" id=\"blocked\">—</span><small>Blocked DNS queries</small></div><div class=\"tile\"><span class=\"value\" id=\"checks\">—</span><small>HTTP connectivity checks</small></div></div><h2>System information</h2><section><div class=\"line\"><small>Firmware</small><span>v1.2</span></div><div class=\"line\"><small>Uptime</small><span id=\"uptime\">—</span></div><div class=\"line\"><small>Free heap</small><span id=\"heap\">—</span></div><div class=\"line\"><small>Network mode</small><span>AP only</span></div></section><footer id=\"state\">Refreshing every 5 seconds</footer></main><script>const el=id=>document.getElementById(id);const names={'80:d2:e5:75:03:37':'Nintendo Switch OLED','c0:a4:cf:56:f7:98':'Nintendo Switch 2','5e:45:5d:78:31:8d':'iPhone (known MAC)'};async function refresh(){try{const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error();const d=await r.json();el('count').textContent=d.clients.length;el('blocked').textContent=d.blocked;el('checks').textContent=d.checks;el('uptime').textContent=Math.floor(d.uptime/3600)+'h '+Math.floor(d.uptime%3600/60)+'m '+d.uptime%60+'s';el('heap').textContent=Math.round(d.heap/1024)+' KB';el('devices').replaceChildren();for(const c of d.clients){const row=document.createElement('div');row.className='device';const left=document.createElement('div');const name=document.createElement('strong');name.textContent=names[c.mac]||'Unknown device';const mac=document.createElement('small');mac.textContent=c.mac;left.append(name,mac);const right=document.createElement('div');right.className='right';const bars=document.createElement('div');const level=c.rssi>=-60?4:c.rssi>=-70?3:c.rssi>=-80?2:1;for(let i=0;i<4;i++){const b=document.createElement('i');b.className='bar'+(i>=level?' dim':'');b.style.height=(5+i*4)+'px';bars.append(b)}const signal=document.createElement('small');signal.textContent=c.rssi+' dBm';right.append(bars,signal);row.append(left,right);el('devices').append(row)}if(!d.clients.length)el('devices').textContent='No connected devices';el('state').textContent='Live · Refreshing every 5 seconds'}catch(e){el('state').textContent='Status unavailable · Retrying'}finally{setTimeout(refresh,5000)}}refresh();</script></body></html>";
 static esp_err_t status(httpd_req_t *r) {
-    wifi_sta_list_t list={0}; esp_wifi_ap_get_sta_list(&list);
+    httpd_resp_set_type(r,"text/html; charset=utf-8");
+    httpd_resp_set_hdr(r,"Cache-Control","no-store");
+    return httpd_resp_send(r,dashboard,sizeof(dashboard)-1);
+}
+static esp_err_t api_status(httpd_req_t *r) {
+    wifi_sta_list_t list={0};
+    if(esp_wifi_ap_get_sta_list(&list)!=ESP_OK)
+        return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"client list unavailable");
     char out[1024];
-    int p=snprintf(out,sizeof(out),
-        "Switch Offline AP v1.1\nNo upstream Wi-Fi or NAT\nClients: %d\n",list.num);
-    for (int i=0;i<list.num && p<900;i++) {
+    int p=snprintf(out,sizeof(out),"{\"blocked\":%lu,\"checks\":%lu,\"uptime\":%llu,\"heap\":%lu,\"clients\":[",
+        (unsigned long)atomic_load(&blocked_queries),(unsigned long)atomic_load(&http_checks),
+        (unsigned long long)(esp_timer_get_time()/1000000),(unsigned long)esp_get_free_heap_size());
+    for(int i=0;i<list.num;i++) {
         uint8_t *m=list.sta[i].mac;
-        p+=snprintf(out+p,sizeof(out)-p,
-            "%02x:%02x:%02x:%02x:%02x:%02x RSSI %d\n",
-            m[0],m[1],m[2],m[3],m[4],m[5],list.sta[i].rssi);
+        int n=snprintf(out+p,sizeof(out)-p,"%s{\"mac\":\"%02x:%02x:%02x:%02x:%02x:%02x\",\"rssi\":%d}",i?",":"",m[0],m[1],m[2],m[3],m[4],m[5],list.sta[i].rssi);
+        if(n<0 || n>=(int)sizeof(out)-p-2) return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"status overflow");
+        p+=n;
     }
-    httpd_resp_set_type(r,"text/plain");
-    return httpd_resp_sendstr(r,out);
+    memcpy(out+p,"]}",3);
+    httpd_resp_set_type(r,"application/json");
+    httpd_resp_set_hdr(r,"Cache-Control","no-store");
+    return httpd_resp_send(r,out,p+2);
 }
 static esp_err_t http_handler(httpd_req_t *r) {
     char host[128]="";
@@ -117,6 +132,7 @@ static esp_err_t http_handler(httpd_req_t *r) {
         for(char *p=host;*p;p++) *p=(char)tolower((unsigned char)*p);
     }
     if(is_probe(host)) {
+        atomic_fetch_add(&http_checks,1);
         /* N-Hole handles every HTTP method and URL path for these hosts. */
         int remaining=r->content_len; char buf[64];
         while(remaining>0) {
@@ -132,6 +148,7 @@ static esp_err_t http_handler(httpd_req_t *r) {
         if(r->method==HTTP_HEAD) return httpd_resp_send(r,NULL,0);
         return httpd_resp_send(r,"ok",2);
     }
+    if(!strcmp(r->uri,"/api/status") && r->method==HTTP_GET) return api_status(r);
     if(!strcmp(r->uri,"/") && r->method==HTTP_GET)
         return status(r);
     return httpd_resp_send_err(r,HTTPD_404_NOT_FOUND,"not found");
